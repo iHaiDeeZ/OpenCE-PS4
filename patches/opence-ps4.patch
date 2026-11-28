@@ -5704,10 +5704,10 @@ index 00000000..f328939a
 +}
 diff --git a/port/ps4/host/host_thread.c b/port/ps4/host/host_thread.c
 new file mode 100644
-index 00000000..8f8a02d9
+index 00000000..5e6708b3
 --- /dev/null
 +++ b/port/ps4/host/host_thread.c
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,287 @@
 +/*
 +HOST_THREAD.C
 +
@@ -5733,6 +5733,67 @@ index 00000000..8f8a02d9
 +
 +int32_t ps4_pthread_rename(void *thread, const char *name) __asm__("scePthreadRename");
 +void *ps4_pthread_self(void) __asm__("scePthreadSelf");
++
++/* libkernel's scePthreadAttr* imports resolve to JIT thunks in the
++0x80000000 window. The guest reuses that window, so the thunk for
++scePthreadAttrSetstack gets overwritten while a map is loading. libkernel's
++wrappers are pure userspace code: scePthreadAttrInit allocates 64 bytes and
++copies a fixed template, and Setstack writes the stack address/size at
++offsets 0x18/0x20. Reproduce that here so no low-window thunk is needed. */
++static const unsigned char ps4_attr_template[64] =
++{
++	0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
++	0xbc, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++};
++
++static int ps4_pthread_attr_init(pthread_attr_t *attr)
++{
++	void *object;
++
++	if (!attr)
++		return 22;
++	object = malloc(sizeof(ps4_attr_template));
++	if (!object)
++		return 12;
++	memcpy(object, ps4_attr_template, sizeof(ps4_attr_template));
++	memset(attr, 0, sizeof(*attr));
++	*(void **)attr = object;
++	return 0;
++}
++
++static int ps4_pthread_attr_setstack(pthread_attr_t *attr, void *stack, size_t size)
++{
++	unsigned char *object;
++
++	if (!attr || !stack || size < 0x4000)
++		return 22;
++	object = *(unsigned char **)attr;
++	if (!object)
++		return 22;
++	*(void **)(object + 0x18) = stack;
++	*(size_t *)(object + 0x20) = size;
++	return 0;
++}
++
++static int ps4_pthread_attr_destroy(pthread_attr_t *attr)
++{
++	void *object;
++
++	if (!attr)
++		return 22;
++	object = *(void **)attr;
++	if (!object)
++		return 22;
++	free(object);
++	*(void **)attr = NULL;
++	return 0;
++}
 +
 +#define GUARD_SIZE 0x4000
 +#define MINIMUM_STACK_SIZE (4 * 1024 * 1024)
@@ -5908,10 +5969,13 @@ index 00000000..8f8a02d9
 +	start->function = function;
 +	start->argument = argument;
 +	snprintf(start->name, sizeof(start->name), "%s", name ? name : "");
-+	pthread_attr_init(&attributes);
-+	pthread_attr_setstack(&attributes, stack, stack_size);
++	int attr_init_result = ps4_pthread_attr_init(&attributes);
++	int attr_stack_result = ps4_pthread_attr_setstack(&attributes, stack, stack_size);
++	if (attr_init_result || attr_stack_result)
++		host_logf(HOST_LOG_ERROR, "thread attr setup for %s: init=%d setstack=%d",
++			start->name, attr_init_result, attr_stack_result);
 +	error = pthread_create(&thread, &attributes, thread_main, start);
-+	pthread_attr_destroy(&attributes);
++	ps4_pthread_attr_destroy(&attributes);
 +	if (error)
 +	{
 +		host_logf(HOST_LOG_ERROR, "cannot start thread %s (%d)", start->name, error);
